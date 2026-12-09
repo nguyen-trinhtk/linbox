@@ -47,6 +47,7 @@
 #ifndef __LINBOX_butterfly_INL
 #define __LINBOX_butterfly_INL
 
+#include <algorithm>
 #include <vector>
 #include "linbox/blackbox/blackbox-interface.h"
 #include "linbox/vector/vector-domain.h"
@@ -66,54 +67,110 @@ namespace LinBox
 	inline Butterfly<Field, Switch>::Butterfly (const Field &F, size_t n, typename Switch::Factory &factory) :
 		_field (&F), _VD (F), _n (n)
 	{
-		buildIndices ();
+		// Truncated Fourier transform (TFT) network
+		size_t N = 1;
+		while (N < _n)
+			N <<= 1; // next power-of-two
+		for (size_t s = 1; s < N; s <<= 1)
+			for (size_t a = N - _n; a < N; ++a)
+				if (!(a & s))
+					_w.push_back (factory.makeSwitch ().getData ());
+	}
 
-		for (unsigned int i = 0; i < _indices.size (); ++i)
-			_switches.push_back (factory.makeSwitch ());
+	template <class Field, class Switch>
+	template <bool T>
+	inline void Butterfly<Field, Switch>::exchange (const Field &f, Element &x, Element &y, const Element &a)
+	{
+		Element u = x, v = y; // capture by values
+		if (!T) {
+			f.axpyin (u, a, v);
+			f.addin (v, u);
+		}
+		else {
+			f.addin (u, v);
+			f.axpyin (v, a, u);
+		}
+		x = u;
+		y = v;
+	}
+
+	template <class Field, class Switch>
+	template <bool T, int S>
+	inline void Butterfly<Field, Switch>::level (const Field &field, Element * __restrict y, const Element *&weights, int n, int stride)
+	{
+		const Field f (field); // register caching
+		const int s = S > 0 ? S : stride;
+		const int head = n % (2 * s);        // entries before the first whole block (N is a multiple of 2s)
+		const int k = std::max (head - s, 0); // switches among them
+		const int blocks = n / (2 * s);
+		if (T)
+			weights -= k + s * blocks;       // the transpose walks the weights backwards
+		const Element * __restrict w = weights; // local copy: the compiler knows w does not overlap y
+		for (int t = 0; t < k; t++)
+			exchange<T> (f, y[t], y[t + s], w[t]);
+		y += head;
+		w += k;
+		for (int j = 0; j < blocks; j++) {
+#pragma GCC unroll 16
+			for (int t = 0; t < s; t++)
+				exchange<T> (f, y[2 * s * j + t], y[2 * s * j + s + t], w[s * j + t]);
+		}
+		if (!T)
+			weights = w + s * blocks; // advance weights
+	}
+
+	template <class Field, class Switch>
+	template <bool T, class OutVector, class InVector>
+	inline OutVector& Butterfly<Field, Switch>::run (OutVector& y, const InVector& x) const
+	{
+		if (_w.empty ()) { // no-op constructor: identity
+			_VD.copy (y, x);
+			return y;
+		}
+
+		std::vector<Element> b (x.begin (), x.end ()); // contiguous buffer; y may be strided
+		const int n = (int) _n;
+		int N = 1;
+		while (N < n)
+			N <<= 1; // next power-of-two
+		const Element *w = _w.data () + (T ? _w.size () : 0);
+		Element *p = b.data ();
+
+		if (!T) {
+			// levels that need shuffling
+			level<T, 1> (field (), p, w, n);
+			level<T, 2> (field (), p, w, n);
+			level<T, 4> (field (), p, w, n);
+			level<T, 8> (field (), p, w, n);
+			// levels with no shuffling
+			for (int s = 16; s < N; s <<= 1)
+				level<T> (field (), p, w, n, s);
+		}
+		else {
+			for (int s = N / 2; s >= 16; s >>= 1)
+				level<T> (field (), p, w, n, s);
+			level<T, 8> (field (), p, w, n);
+			level<T, 4> (field (), p, w, n);
+			level<T, 2> (field (), p, w, n);
+			level<T, 1> (field (), p, w, n);
+		}
+
+		std::copy (b.begin (), b.end (), y.begin ());
+		return y;
 	}
 
 	template <class Field, class Switch>
 	template<class OutVector, class InVector>
 	inline OutVector& Butterfly<Field, Switch>::apply (OutVector& y, const InVector& x) const
 	{
-		std::vector< std::pair<size_t, size_t> >::const_iterator idx_iter = _indices.begin ();
-		typename std::vector<Switch>::const_iterator switch_iter = _switches.begin ();
-
-		_VD.copy (y, x);
-
-		for (; idx_iter != _indices.end (); ++idx_iter, ++switch_iter)
-			switch_iter->apply (field(), y[idx_iter->first], y[idx_iter->second]);
-
-		return y;
+		return run<false> (y, x);
 	}
 
 	template <class Field, class Switch>
 	template <class OutVector, class InVector>
 	inline OutVector& Butterfly<Field, Switch>::applyTranspose (OutVector& y, const InVector& x) const
 	{
-		std::vector< std::pair<size_t, size_t> >::const_reverse_iterator idx_iter = _indices.rbegin ();
-		typename std::vector<Switch>::const_reverse_iterator switch_iter = _switches.rbegin ();
-
-		_VD.copy (y, x);
-
-		for (; idx_iter != _indices.rend (); ++idx_iter, ++switch_iter)
-			switch_iter->applyTranspose (field(), y[idx_iter->first], y[idx_iter->second]);
-
-		return y;
-	}
-
-	template <class Field, class Switch>
-	void Butterfly<Field, Switch>::buildIndices ()
-	{
-		// Truncated Fourier transform (TFT) network
-		size_t N = 1; 
-		while (N < _n) 
-			N <<= 1; // next power-of-two
-		const size_t offset = N - _n;
-		for (size_t s = 1; s < N; s <<= 1)
-			for (size_t a = offset; a < N; ++a)
-				if (!(a & s)) 
-					_indices.emplace_back (a - offset, a - offset + s);
+		return run<true> (y, x);
 	}
 
 // Disabled by the TFT butterfly change
@@ -467,33 +524,6 @@ namespace LinBox
 		*/
 		~CekstvSwitch () {}
 
-		/** Apply switch function.
-		 * Switches the elements in references according to the
-		 * exchange matrix introduced in "Efficient Matrix
-		 * Preconditioners for Black Box Linear Algebra" by Chen, Eberly,
-		 * Kaltofen, Saunders, Turner, and Villard and the current field element
-		 * specified in the switch object.
-		 * @return bool true if swapped, false otherwise
-		 * @param F
-		 * @param x reference to first element to be switched
-		 * @param y reference to second element to be switched
-		 */
-		bool apply (const Field &F, Element &x, Element &y) const;
-
-		/** Apply switch transpose function.
-		 * Switches the elements in references according to the
-		 * transpose of the exchange matrix introduced in "Efficient Matrix
-		 * Preconditioners for Black Box Linear Algebra" by Chen, Eberly,
-		 * Kaltofen, Saunders, Turner, and Villard and the current field element
-		 * specified in the switch object.
-		 * @return bool true if swapped, false otherwise
-		 * @param F
-		 * @param x reference to first element to be switched
-		 * @param y reference to second element to be switched
-		 */
-		bool applyTranspose (const Field &F, Element &x, Element &y) const;
-
-
 		template<typename _Tp1>
 		struct rebind
 		{
@@ -534,28 +564,6 @@ namespace LinBox
 
 		typename Field::RandIter _r;
 	};
-
-	template <class Field>
-	inline bool CekstvSwitch<Field>::apply (const Field             &F,
-						typename Field::Element &x,
-						typename Field::Element &y) const
-	{
-		F.axpyin (x, _a, y);
-		F.addin (y, x);
-
-		return true;
-	}
-
-	template <class Field>
-	inline bool CekstvSwitch<Field>::applyTranspose (const Field             &F,
-							 typename Field::Element &x,
-							 typename Field::Element &y) const
-	{
-		F.addin (x, y);
-		F.axpyin (y, _a, x);
-
-		return true;
-	}
 
 // End cekstv switch
 // Disabled by the TFT butterfly change

@@ -48,6 +48,7 @@
 
 #include "linbox/blackbox/blackbox-interface.h"
 #include "linbox/vector/vector-domain.h"
+#include "linbox/field/hom.h"
 
 /*! @file blackbox/butterfly.h
 */
@@ -167,17 +168,10 @@ namespace LinBox
 			typedef Butterfly<_Tp1, _Sw1> other;
 
 			void operator() (other & Ap, const Self_t& A) {
-				//             other LAp(F,A._n);
-				Ap.indices() = A.indices();
-
-				typename std::vector<Switch>::const_iterator sit = A.switchesBegin();
-
-				for( ; sit != A.switchesEnd(); ++sit) {
-					_Sw1 newsw;
-					typename Switch::template rebind<_Tp1>() (newsw, *sit, Ap.field(), A.field());
-					Ap.switches().push_back( newsw );
-				}
-				//             Ap = new other(LAp);
+				Hom<Field, _Tp1> hom (A.field (), Ap.field ());
+				Ap.weights ().resize (A.weights ().size ());
+				for (size_t i = 0; i < A.weights ().size (); ++i)
+					hom.image (Ap.weights ()[i], A.weights ()[i]);
 			}
 		};
 
@@ -211,14 +205,8 @@ namespace LinBox
 
 		// Required for rebind
 		// Don't know how to tell that rebind should be friend ...
-		std::vector< std::pair< size_t, size_t > > indices() const
-		{ return this->_indices; }
-		std::vector< std::pair< size_t, size_t > >& indices() { return this->_indices; }
-		typename std::vector<Switch>::const_iterator switchesBegin() const
-		{ return this->_switches.begin();}
-		typename std::vector<Switch>::const_iterator switchesEnd() const
-		{ return this->_switches.end(); }
-		std::vector<Switch>& switches() { return _switches; }
+		const std::vector<Element>& weights() const { return _w; }
+		std::vector<Element>& weights() { return _w; }
 
 
 	private:
@@ -231,15 +219,20 @@ namespace LinBox
 		// Number of rows and columns of square matrix.
 		size_t _n;
 
-		// Vector of index pairs.  These are the indices to be switched with
-		// a given switch.
-		std::vector< std::pair< size_t, size_t > > _indices;
+		// Switch parameters of the TFT network
+		std::vector<Element> _w;
 
-		// Vector of switches
-		std::vector<Switch> _switches;
+		// Exchange of one CEKSTV switch with param `a`
+		template <bool T>
+		static void exchange (const Field &f, Element &x, Element &y, const Element &a);
 
-		// Build the vector of indices
-		void buildIndices ();
+		// Apply one level of stride s
+		template <bool T, int S = 0>
+		static void level (const Field &field, Element * __restrict y, const Element *&weights, int n, int stride = S);
+
+		// y = Ax (or y = A^Tx)
+		template <bool T, class OutVector, class InVector>
+		OutVector& run (OutVector &y, const InVector &x) const;
 
 	}; // template <class Field, class Vector> class Butterfly
 
