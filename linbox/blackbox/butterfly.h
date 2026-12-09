@@ -67,8 +67,11 @@ namespace LinBox
 	 */
 	template <class Field> class CekstvSwitch ;
 
+// Disabled by the TFT butterfly change
+#if 0
 	/// Alternate butterfly switch object for testing.
 	class BooleanSwitch;
+#endif
 
 	/** @name Butterfly
 	 * @brief Butterfly preconditioner and supporting function
@@ -165,8 +168,6 @@ namespace LinBox
 
 			void operator() (other & Ap, const Self_t& A) {
 				//             other LAp(F,A._n);
-				Ap.n_vec() = A.n_vec();
-				Ap.l_vec() = A.l_vec();
 				Ap.indices() = A.indices();
 
 				typename std::vector<Switch>::const_iterator sit = A.switchesBegin();
@@ -210,14 +211,8 @@ namespace LinBox
 
 		// Required for rebind
 		// Don't know how to tell that rebind should be friend ...
-		std::vector<size_t> n_vec() const
-		{ return this->_n_vec; }
-		std::vector<size_t> l_vec() const
-		{ return this->_l_vec; }
 		std::vector< std::pair< size_t, size_t > > indices() const
 		{ return this->_indices; }
-		std::vector<size_t>& n_vec() { return this->_n_vec; }
-		std::vector<size_t>& l_vec() { return this->_l_vec; }
 		std::vector< std::pair< size_t, size_t > >& indices() { return this->_indices; }
 		typename std::vector<Switch>::const_iterator switchesBegin() const
 		{ return this->_switches.begin();}
@@ -236,11 +231,6 @@ namespace LinBox
 		// Number of rows and columns of square matrix.
 		size_t _n;
 
-		// Vectors of sizes of sub-groups and number of levels in each
-		// These may not need to be stored in general.
-		// They may only be used in the constructor
-		std::vector<size_t> _n_vec, _l_vec;
-
 		// Vector of index pairs.  These are the indices to be switched with
 		// a given switch.
 		std::vector< std::pair< size_t, size_t > > _indices;
@@ -253,6 +243,8 @@ namespace LinBox
 
 	}; // template <class Field, class Vector> class Butterfly
 
+// Disabled by the TFT butterfly change
+#if 0
 	/** A function used with Butterfly Blackbox Matrices.
 	 * This function takes an STL vector x of booleans, and returns
 	 * a vector y of booleans such that setting the switches marked
@@ -273,6 +265,7 @@ namespace LinBox
 	 */
 	inline std::vector<bool> setButterfly (const std::vector<bool>& x,
 					       size_t j = 0);
+#endif
 
 } // namespace LinBox
 

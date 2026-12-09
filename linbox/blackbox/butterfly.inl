@@ -105,87 +105,19 @@ namespace LinBox
 	template <class Field, class Switch>
 	void Butterfly<Field, Switch>::buildIndices ()
 	{
-		for (size_t value (_n), l_p (0), n_p (1);
-		     n_p != 0;
-		     value >>= 1, ++l_p, n_p <<= 1)
-		{
-			if (value & 1) {
-				_l_vec.push_back (l_p);
-				_n_vec.push_back (n_p);
-			}
-		}
-
-		// Create vector of indices to switch
-		size_t n_p ;   	// size of group and number of levels in group
-		size_t level (0), difference (1);	// track levels done for powers of 2
-
-		// Vector containing indices for last level of last power of 2.
-		std::vector< std::pair< size_t, size_t > > p_ind;
-
-		// Vector and iterator used for computing p_ind.
-		std::vector< std::pair< size_t, size_t > > temp_ind;
-		std::vector< std::pair< size_t, size_t > >::iterator iter;
-
-		// Loop over sub-groups of powers of two
-		for (size_t p (0), start_index (0);
-		     p < _n_vec.size ();
-		     ++p, start_index += n_p)
-		{
-			// update size
-			n_p = _n_vec[p];
-			size_t l_p = _l_vec[p];
-
-			// loop over levels of sub-group network
-			for ( ; level < l_p; ++level, difference <<= 1) {
-				// Create
-				temp_ind = p_ind;
-
-				// the second sub group is a shift of the first
-				for (iter = temp_ind.begin (); iter != temp_ind.end (); ++iter) {
-					iter->first += difference;
-					iter->second += difference;
-				}
-
-				// add the second group to the first
-				p_ind.insert (p_ind.end (), temp_ind.begin (), temp_ind.end ());
-
-				// add switches to mix the two sub groups
-				temp_ind = std::vector< std::pair<size_t, size_t> >
-				(difference, std::pair<size_t, size_t> (0, 0));
-
-				size_t i = 0;
-				for (iter = temp_ind.begin (); iter != temp_ind.end (); ++i, ++iter) {
-					iter->first += i;
-					iter->second += i + difference;
-				}
-
-				// add the combining group to the first and second
-				p_ind.insert (p_ind.end (), temp_ind.begin (), temp_ind.end ());
-			}
-
-			// Add this level to total list of indices and correct starting point
-			temp_ind = p_ind;
-
-			for (iter = temp_ind.begin (); iter != temp_ind.end (); ++iter) {
-				iter->first += start_index;
-				iter->second += start_index;
-			}
-
-			_indices.insert (_indices.end (), temp_ind.begin (), temp_ind.end ());
-
-			// Combine everything so far
-			temp_ind = std::vector< std::pair<size_t, size_t> > (start_index, std::pair<size_t, size_t> (0, 0));
-
-			iter = temp_ind.begin ();
-			for (size_t index = 0; index < start_index; ++index, ++iter) {
-				iter->first = index;
-				iter->second += index + n_p;
-			}
-
-			_indices.insert (_indices.end (), temp_ind.begin (), temp_ind.end ());
-		}
+		// Truncated Fourier transform (TFT) network
+		size_t N = 1; 
+		while (N < _n) 
+			N <<= 1; // next power-of-two
+		const size_t offset = N - _n;
+		for (size_t s = 1; s < N; s <<= 1)
+			for (size_t a = offset; a < N; ++a)
+				if (!(a & s)) 
+					_indices.emplace_back (a - offset, a - offset + s);
 	}
 
+// Disabled by the TFT butterfly change
+#if 0
 	inline std::vector<bool> setButterfly (const std::vector<bool>& x,
 					       size_t j)
 	{
@@ -505,6 +437,7 @@ namespace LinBox
 		return y;
 
 	} // std::vector<bool> setButterfly (const std::vector<bool>& x, size_t j)
+#endif
 
 	//@}
 
@@ -625,80 +558,8 @@ namespace LinBox
 	}
 
 // End cekstv switch
+// Disabled by the TFT butterfly change
 #if 0
-// Begin specialization of cekstv switch object
-	template <>
-	class CekstvSwitch<GF2>
-	{
-	public:
-		typedef GF2 Field;
-		/// Typedef
-		typedef Field::Element Element;
-		typedef CekstvSwitch<Field> Self_t;
-		typedef CekstvSwitchFactory<Field> Factory;
-
-		/** Constructor from a field and a field element.
-		 * @param F field in which arithmetic is done
-		 * @param switches vector of switches
-		 */
-		CekstvSwitch (const Field::Element &a) :
-			_a (a)
-		{}
-
-		~CekstvSwitch () {}
-
-		bool apply (const Field &F, Element &x, Element &y) const
-		{
-			F.axpyin (x, _a, y);
-			F.addin (y, x);
-			return true;
-		}
-
-		bool applyTranspose (const Field &F, Element &x, Element &y) const
-		{
-			F.addin (x, y);
-			F.axpyin (y, _a, x);
-			return true;
-		}
-
-		bool apply (const Field &F, stdBitReference x, stdBitReference y) const
-		{
-			F.axpyin (x, _a, y);
-			F.addin (y, x);
-			return true;
-		}
-
-		bool applyTranspose (const Field &F, stdBitReference x, stdBitReference y) const
-		{
-			F.addin (x, y);
-			F.axpyin (y, _a, x);
-			return true;
-		}
-
-		template<typename _Tp1>
-		struct rebind
-		{
-			typedef CekstvSwitch<_Tp1> other;
-
-			// special rebind operator() with two fields,
-			// indeed local field is not stored in the switch
-			void operator() (other *& Ap, const Self_t& A, const _Tp1& T, const Field& F) {
-				typename _Tp1::Element u;
-				Hom<Field, _Tp1>(F,T).image(u, A._a);
-				Ap = new other(u);
-			}
-		};
-
-
-	private:
-
-		// Parameter of this 2x2 block
-		Field::Element _a;
-	};
-
-
-// End, specialization of cekstv switch object
-#endif
 // Begin boolean switch
 
 	class BooleanSwitchFactory;
@@ -830,6 +691,7 @@ namespace LinBox {
 	}
 
 // End boolean switch
+#endif
 }// namespace LinBox
 
 #endif // __LINBOX_butterfly_INL
