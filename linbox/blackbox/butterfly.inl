@@ -48,6 +48,8 @@
 #define __LINBOX_butterfly_INL
 
 #include <algorithm>
+#include <cstring>
+#include <type_traits>
 #include <vector>
 #include "linbox/blackbox/blackbox-interface.h"
 #include "linbox/vector/vector-domain.h"
@@ -61,6 +63,113 @@
  */
 namespace LinBox
 {
+	namespace Protected
+	{
+	
+// Use compiler's built-in shuffle
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_shufflevector)
+#define __LINBOX_BUTTERFLY_SHUFFLE
+#endif
+#endif
+
+// Bytes per SIMD register (0 if scalar)
+#if !defined(__LINBOX_BUTTERFLY_SHUFFLE)
+		// No builtin shuffle intrinsics
+		const int butterflySimdBytes = 0;
+#elif defined(__AVX512F__)
+		const int butterflySimdBytes = 64;
+#elif defined(__AVX2__)
+		const int butterflySimdBytes = 32;
+#elif defined(__SSE2__) || defined(__ARM_NEON)
+		const int butterflySimdBytes = 16;
+#else
+		const int butterflySimdBytes = 0;
+#endif
+#undef __LINBOX_BUTTERFLY_SHUFFLE
+
+
+		template <class Element>
+		struct ButterflyVL {
+			// Number of elements per SIMD register
+			static const int value = (
+				std::is_arithmetic<Element>::value // built-in numeric type (e.g. not GMP types)
+				&& butterflySimdBytes > 0 // has SIMD
+				&& sizeof(Element) <= 8 // element at most 64bit
+			) ? butterflySimdBytes / (int)sizeof(Element) : 1;
+		};
+
+		// Compiled: lanes (0, 1, 2, ...., N-1) by recursion 
+		template <int... I> struct Lanes {}; // List of lanes
+		template <int N, int... I> struct MakeLanes : MakeLanes<N - 1, N - 1, I...> {}; // Recurse
+		template <int... I> struct MakeLanes<0, I...> { typedef Lanes<I...> type; }; // Base case
+
+		/* Shuffling
+		 *
+		 * In the low levels (stride S < VL), the lo and hi entries of the switches are
+		 * interleaved in y, so one register holds a mix of both. To let the compiler
+		 * auto-vectorize the switches:
+		 *   1. deinterleave: y -> one register of only lo, one of only hi
+		 *   2. apply the switches
+		 *   3. interleave: put lo and hi back in their places in y
+		 */
+		template <class Element, int S, int VL = ButterflyVL<Element>::value>
+		struct ButterflyShuffle {
+			typedef Element Reg __attribute__((vector_size(VL*sizeof(Element))));
+			typedef typename MakeLanes<VL>::type All;
+
+			static void deinterleave(const Element *y, Element *lo, Element *hi) {
+				deinterleave_(y, lo, hi, All());
+			}
+			static void interleave(Element *y, const Element *lo, const Element *hi) {
+				interleave_(y, lo, hi, All());
+			}
+
+		private:
+			// Position of lo/hi of i-th switch
+			static constexpr int loPos(int i) { return (i / S) * (2 * S) + i % S; }
+			static constexpr int hiPos(int i) { return loPos(i) + S; }
+			// Which i-th switch does the position belongs to
+			static constexpr int switchAt(int p) { return (p / (2 * S)) * S + p % S; }
+			static constexpr bool isHi(int p) { return p % (2 * S) >= S; } // is position a hi or a lo
+			// for interleaving
+			static constexpr int source(int p) { 
+				return isHi(p) ? (VL + switchAt(p)) : switchAt(p); 
+			}
+
+			template <int... I>
+			static void deinterleave_(const Element *y, Element *lo, Element *hi, Lanes<I...>)
+			{
+				Reg y1, y2;
+				std::memcpy(&y1, y, sizeof(Reg));
+				std::memcpy(&y2, y + VL, sizeof(Reg));
+				const Reg l = __builtin_shufflevector(y1, y2, loPos(I)...);
+				const Reg h = __builtin_shufflevector(y1, y2, hiPos(I)...);
+				std::memcpy(lo, &l, sizeof(Reg));
+				std::memcpy(hi, &h, sizeof(Reg));
+			}
+
+			template <int... I>
+			static void interleave_(Element *y, const Element *lo, const Element *hi, Lanes<I...>)
+			{
+				Reg l, h;
+				std::memcpy(&l, lo, sizeof(Reg));
+				std::memcpy(&h, hi, sizeof(Reg));
+				const Reg y1 = __builtin_shufflevector(l, h, source(I)...);
+				const Reg y2 = __builtin_shufflevector(l, h, source(VL + I)...);
+				std::memcpy(y, &y1, sizeof(Reg));
+				std::memcpy(y + VL, &y2, sizeof(Reg));
+			}
+		};
+
+		// Scalar (no SIMD): empty
+		template <class Element, int S>
+		struct ButterflyShuffle<Element, S, 1> {
+			static void deinterleave(const Element *, Element *, Element *) {}
+			static void interleave(Element *, const Element *, const Element *) {}
+		};
+	}
+
 	// Implementation of Butterfly methods
 
 	template <class Field, class Switch>
@@ -100,30 +209,55 @@ namespace LinBox
 	{
 		const Field f (field); // register caching
 		const int s = S > 0 ? S : stride;
-		const int head = n % (2 * s);        // entries before the first whole block (N is a multiple of 2s)
+		const int head = n % (2 * s);        // entries at the start that do not fill 2s
 		const int k = std::max (head - s, 0); // switches among them
-		const int blocks = n / (2 * s);
+		int left = n - head;
 		if (T)
-			weights -= k + s * blocks;       // the transpose walks the weights backwards
+			weights -= k + left / 2;  // reversed traversal order
 		const Element * __restrict w = weights; // local copy: the compiler knows w does not overlap y
 		for (int t = 0; t < k; t++)
 			exchange<T> (f, y[t], y[t + s], w[t]);
 		y += head;
 		w += k;
-		for (int j = 0; j < blocks; j++) {
+	
+		const int VL = Protected::ButterflyVL<Element>::value;
+		const bool shuffled = (S > 0) && (S <= VL) && (VL > 1);
+		if (shuffled) {
+			// level needs shuffling
+			typedef Protected::ButterflyShuffle<Element, (shuffled ? S : 1)> Shuffle;
+			const int pairs = left / (2 * VL); // pairs of registers
+			
+			for (int j = 0; j < pairs; j++) {
+				Element lo[VL], hi[VL];
+				Shuffle::deinterleave(y, lo, hi);
+				for (int i = 0; i < VL; i++)
+					// now autovectorized
+					exchange<T>(f, lo[i], hi[i], w[i]); 
+				Shuffle::interleave(y, lo, hi);
+				// advance
+				y += 2 * VL;
+				w += VL;
+			}
+			left %= 2 * VL; // too few to fill a pair
+		}
+
+		for (; left > 0; left -= 2 * s) {
 #pragma GCC unroll 16
 			for (int t = 0; t < s; t++)
-				exchange<T> (f, y[2 * s * j + t], y[2 * s * j + s + t], w[s * j + t]);
+				exchange<T>(f, y[t], y[s + t], w[t]);
+			y += 2 * s;
+			w += s;
 		}
 		if (!T)
-			weights = w + s * blocks; // advance weights
+			weights = w; // advance weights
 	}
 
 	template <class Field, class Switch>
 	template <bool T, class OutVector, class InVector>
 	inline OutVector& Butterfly<Field, Switch>::run (OutVector& y, const InVector& x) const
 	{
-		if (_w.empty ()) { // no-op constructor: identity
+		// no-op constructor: identity
+		if (_w.empty()) { 
 			_VD.copy (y, x);
 			return y;
 		}
