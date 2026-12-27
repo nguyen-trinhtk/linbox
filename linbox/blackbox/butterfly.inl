@@ -170,10 +170,88 @@ namespace LinBox
 		};
 	}
 
+	// Multiplication methods: axpyin does r += w * x, with pw = precompute(w)
+
+	// Regular mul
+	template <class Field>
+	struct PlainMul {
+		typedef typename Field::Element Element;
+		const Field f;
+
+		explicit PlainMul(const Field &F) : f(F) {}
+		bool usable() const { return false; } // nothing to precompute
+		Element precompute(Element &w) const { return w; }
+		void axpyin(Element &r, const Element &w, const Element &x, const Element &) const { f.axpyin(r, w, x); }
+		void addin(Element &r, const Element &x) const { f.addin(r, x); }
+	};
+
+	// Shoup-Barrett mul
+	// Precompute pw = floor(w 2^m / p)
+	template <class Field>
+	struct ShoupMul {
+		typedef typename Field::Element Element;
+		typedef typename Field::Residu_t Residu_t;
+		typedef typename Field::Compute_t Compute_t;
+		static const int m = 4 * sizeof(Compute_t);
+		const Field f;
+
+		explicit ShoupMul(const Field &F) : f(F) {}
+		bool usable() const { return f.characteristic() < (Compute_t(1) << (m - 1)); }
+		Element precompute(Element &w) const
+		{
+			f.reduce(w); // a rebound weight may be >= p
+			Compute_t q;
+			f.precomp_b(q, w);
+			return (Element)(Residu_t)q;
+		}
+		void axpyin(Element &r, const Element &w, const Element &x, const Element &pw) const
+		{ f.axpyin_precomp_b(r, x, w, (Compute_t)(Residu_t)pw); }
+		void addin(Element &r, const Element &x) const { f.add_precomp(r, r, x); }
+	};
+
+	// Montgomery mul
+	// Precompute: pw = w 2^m mod p
+	template <class Field>
+	struct MontgomeryMul {
+		typedef typename Field::Element Element;
+		typedef typename Field::Residu_t Residu_t;
+		typedef typename std::make_unsigned<typename Field::Compute_t>::type U;
+		static const int m = 4 * sizeof(U);
+		static const U low = (U(1) << m) - 1;
+		Residu_t p, nim; // nim = -1/p mod 2^m
+
+		explicit MontgomeryMul(const Field &F) : p((Residu_t)F.characteristic())
+		{
+			uint64_t inv = p; // 1/p by Newton's iteration
+			for (int i = 0; i < 5; ++i)
+				inv *= 2 - p * inv;
+			nim = (Residu_t)((0 - inv) & low);
+		}
+		bool usable() const { return p % 2 == 1 && p < (U(1) << (m - 1)); }
+		Element precompute(Element &w) const
+		{
+			w = (Element)((Residu_t)w % p); // a rebound weight may be >= p
+			return (Element)(((U)w << m) % p);
+		}
+		void axpyin(Element &r, const Element &, const Element &x, const Element &pw) const
+		{
+			const U t = (U)x * (U)pw;
+			const U q = (t * nim) & low;
+			addin(r, (Element)reduce((Residu_t)((t + q * p) >> m)));
+		}
+		void addin(Element &r, const Element &x) const { r = (Element)reduce((Residu_t)r + (Residu_t)x); }
+		// [0, 2p) -> [0, p)
+		Residu_t reduce(Residu_t a) const
+		{
+			const Residu_t b = a - p;
+			return b < a ? b : a;
+		}
+	};
+
 	// Implementation of Butterfly methods
 
-	template <class Field, class Switch>
-	inline Butterfly<Field, Switch>::Butterfly (const Field &F, size_t n, typename Switch::Factory &factory) :
+	template <class Field, class Switch, template <class> class Mul>
+	inline Butterfly<Field, Switch, Mul>::Butterfly (const Field &F, size_t n, typename Switch::Factory &factory) :
 		_field (&F), _VD (F), _n (n)
 	{
 		// Truncated Fourier transform (TFT) network
@@ -184,41 +262,56 @@ namespace LinBox
 			for (size_t a = N - _n; a < N; ++a)
 				if (!(a & s))
 					_w.push_back (factory.makeSwitch ().getData ());
+		precompute();
 	}
 
-	template <class Field, class Switch>
-	template <bool T>
-	inline void Butterfly<Field, Switch>::exchange (const Field &f, Element &x, Element &y, const Element &a)
+	template <class Field, class Switch, template <class> class Mul>
+	inline void Butterfly<Field, Switch, Mul>::precompute()
+	{
+		const Mul<Field> mul(field());
+		_pw.clear();
+		if (mul.usable())
+			for (size_t i = 0; i < _w.size(); ++i)
+				_pw.push_back(mul.precompute(_w[i]));
+	}
+
+	template <class Field, class Switch, template <class> class Mul>
+	template <bool T, class M>
+	inline void Butterfly<Field, Switch, Mul>::exchange(const M &f, Element &x, Element &y, const Element &a, const Element &pa)
 	{
 		Element u = x, v = y; // capture by values
 		if (!T) {
-			f.axpyin (u, a, v);
+			f.axpyin(u, a, v, pa);
 			f.addin (v, u);
 		}
 		else {
 			f.addin (u, v);
-			f.axpyin (v, a, u);
+			f.axpyin(v, a, u, pa);
 		}
 		x = u;
 		y = v;
 	}
 
-	template <class Field, class Switch>
-	template <bool T, int S>
-	inline void Butterfly<Field, Switch>::level (const Field &field, Element * __restrict y, const Element *&weights, int n, int stride)
+	template <class Field, class Switch, template <class> class Mul>
+	template <bool T, int S, class M>
+	inline void Butterfly<Field, Switch, Mul>::level(const M &mul, Element * __restrict y, const Element *&weights, const Element *&precomps, int n, int stride)
 	{
-		const Field f (field); // register caching
+		const M f(mul); // register caching
 		const int s = S > 0 ? S : stride;
 		const int head = n % (2 * s);        // entries at the start that do not fill 2s
 		const int k = std::max (head - s, 0); // switches among them
 		int left = n - head;
-		if (T)
-			weights -= k + left / 2;  // reversed traversal order
+		if (T) { // reversed traversal order
+			weights -= k + left / 2;
+			precomps -= k + left / 2;
+		}
 		const Element * __restrict w = weights; // local copy: the compiler knows w does not overlap y
+		const Element * __restrict pw = precomps;
 		for (int t = 0; t < k; t++)
-			exchange<T> (f, y[t], y[t + s], w[t]);
+			exchange<T>(f, y[t], y[t + s], w[t], pw[t]);
 		y += head;
 		w += k;
+		pw += k;
 	
 		const int VL = Protected::ButterflyVL<Element>::value;
 		const bool shuffled = (S > 0) && (S <= VL) && (VL > 1);
@@ -232,11 +325,12 @@ namespace LinBox
 				Shuffle::deinterleave(y, lo, hi);
 				for (int i = 0; i < VL; i++)
 					// now autovectorized
-					exchange<T>(f, lo[i], hi[i], w[i]); 
+					exchange<T>(f, lo[i], hi[i], w[i], pw[i]);
 				Shuffle::interleave(y, lo, hi);
 				// advance
 				y += 2 * VL;
 				w += VL;
+				pw += VL;
 			}
 			left %= 2 * VL; // too few to fill a pair
 		}
@@ -244,17 +338,20 @@ namespace LinBox
 		for (; left > 0; left -= 2 * s) {
 #pragma GCC unroll 16
 			for (int t = 0; t < s; t++)
-				exchange<T>(f, y[t], y[s + t], w[t]);
+				exchange<T>(f, y[t], y[s + t], w[t], pw[t]);
 			y += 2 * s;
 			w += s;
+			pw += s;
 		}
-		if (!T)
-			weights = w; // advance weights
+		if (!T) { // advance weights
+			weights = w;
+			precomps = pw;
+		}
 	}
 
-	template <class Field, class Switch>
-	template <bool T, class OutVector, class InVector>
-	inline OutVector& Butterfly<Field, Switch>::run (OutVector& y, const InVector& x) const
+	template <class Field, class Switch, template <class> class Mul>
+	template <bool T, class M, class OutVector, class InVector>
+	inline OutVector& Butterfly<Field, Switch, Mul>::run(const M &mul, OutVector& y, const InVector& x) const
 	{
 		// no-op constructor: identity
 		if (_w.empty()) { 
@@ -268,43 +365,48 @@ namespace LinBox
 		while (N < n)
 			N <<= 1; // next power-of-two
 		const Element *w = _w.data () + (T ? _w.size () : 0);
+		const Element *pw = _pw.empty() ? w : _pw.data() + (T ? _pw.size() : 0);
 		Element *p = b.data ();
 
 		if (!T) {
 			// levels that need shuffling
-			level<T, 1> (field (), p, w, n);
-			level<T, 2> (field (), p, w, n);
-			level<T, 4> (field (), p, w, n);
-			level<T, 8> (field (), p, w, n);
+			level<T, 1>(mul, p, w, pw, n);
+			level<T, 2>(mul, p, w, pw, n);
+			level<T, 4>(mul, p, w, pw, n);
+			level<T, 8>(mul, p, w, pw, n);
 			// levels with no shuffling
 			for (int s = 16; s < N; s <<= 1)
-				level<T> (field (), p, w, n, s);
+				level<T>(mul, p, w, pw, n, s);
 		}
 		else {
 			for (int s = N / 2; s >= 16; s >>= 1)
-				level<T> (field (), p, w, n, s);
-			level<T, 8> (field (), p, w, n);
-			level<T, 4> (field (), p, w, n);
-			level<T, 2> (field (), p, w, n);
-			level<T, 1> (field (), p, w, n);
+				level<T>(mul, p, w, pw, n, s);
+			level<T, 8>(mul, p, w, pw, n);
+			level<T, 4>(mul, p, w, pw, n);
+			level<T, 2>(mul, p, w, pw, n);
+			level<T, 1>(mul, p, w, pw, n);
 		}
 
 		std::copy (b.begin (), b.end (), y.begin ());
 		return y;
 	}
 
-	template <class Field, class Switch>
+	template <class Field, class Switch, template <class> class Mul>
 	template<class OutVector, class InVector>
-	inline OutVector& Butterfly<Field, Switch>::apply (OutVector& y, const InVector& x) const
+	inline OutVector& Butterfly<Field, Switch, Mul>::apply (OutVector& y, const InVector& x) const
 	{
-		return run<false> (y, x);
+		if (_pw.empty())
+			return run<false>(PlainMul<Field>(field()), y, x);
+		return run<false>(Mul<Field>(field()), y, x);
 	}
 
-	template <class Field, class Switch>
+	template <class Field, class Switch, template <class> class Mul>
 	template <class OutVector, class InVector>
-	inline OutVector& Butterfly<Field, Switch>::applyTranspose (OutVector& y, const InVector& x) const
+	inline OutVector& Butterfly<Field, Switch, Mul>::applyTranspose (OutVector& y, const InVector& x) const
 	{
-		return run<true> (y, x);
+		if (_pw.empty())
+			return run<true>(PlainMul<Field>(field()), y, x);
+		return run<true>(Mul<Field>(field()), y, x);
 	}
 
 // Disabled by the TFT butterfly change

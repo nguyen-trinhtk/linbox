@@ -68,6 +68,17 @@ namespace LinBox
 	 */
 	template <class Field> class CekstvSwitch ;
 
+	/* Modular arithmetic classes
+	 *
+	 * Shoup and Montgomery fall back to PlainMul if p does not satisfy:
+	 *   - ShoupMul:      p < 2^(w/2-1)
+	 *   - MontgomeryMul: p < 2^(w/2-1) and p odd
+	 * where w = bits of Compute_t
+	 */
+	template <class Field> struct PlainMul;
+	template <class Field> struct ShoupMul;
+	template <class Field> struct MontgomeryMul;
+
 // Disabled by the TFT butterfly change
 #if 0
 	/// Alternate butterfly switch object for testing.
@@ -94,13 +105,14 @@ namespace LinBox
 	 *
 	 * @param Vector LinBox dense vector type
 	 * @param Switch switch object type
+	 * @param Mul PlainMul, ShoupMul or MontgomeryMul
 	 \ingroup blackbox
 	 */
-	template <class _Field, class Switch = CekstvSwitch<_Field>>
+	template <class _Field, class Switch = CekstvSwitch<_Field>, template <class> class Mul = PlainMul>
 	class Butterfly : public BlackboxInterface {
 	public:
 		typedef _Field Field;
-		typedef Butterfly<_Field, Switch> Self_t;
+		typedef Butterfly<_Field, Switch, Mul> Self_t;
 		typedef typename Field::Element Element;
 
 		/** No-Op Constructor
@@ -165,21 +177,22 @@ namespace LinBox
 
 		template<typename _Tp1, typename _Sw1 = typename Switch::template rebind<_Tp1>::other>
 		struct rebind {
-			typedef Butterfly<_Tp1, _Sw1> other;
+			typedef Butterfly<_Tp1, _Sw1, Mul> other;
 
 			void operator() (other & Ap, const Self_t& A) {
 				Hom<Field, _Tp1> hom (A.field (), Ap.field ());
 				Ap.weights ().resize (A.weights ().size ());
 				for (size_t i = 0; i < A.weights ().size (); ++i)
 					hom.image (Ap.weights ()[i], A.weights ()[i]);
+				Ap.precompute();
 			}
 		};
 
 		template<typename _Tp1, typename _Sw1>
-		Butterfly (const Butterfly<_Tp1,_Sw1>& B, const Field &F) :
+		Butterfly (const Butterfly<_Tp1,_Sw1,Mul>& B, const Field &F) :
 			_field (&F), _VD (F), _n (B.rowdim())
 		{
-			typename Butterfly<_Tp1,_Sw1>::template rebind<Field>() (*this, B);
+			typename Butterfly<_Tp1,_Sw1,Mul>::template rebind<Field>() (*this, B);
 		}
 
 
@@ -207,6 +220,7 @@ namespace LinBox
 		// Don't know how to tell that rebind should be friend ...
 		const std::vector<Element>& weights() const { return _w; }
 		std::vector<Element>& weights() { return _w; }
+		void precompute(); // call after `weights` changes
 
 
 	private:
@@ -221,18 +235,19 @@ namespace LinBox
 
 		// Switch parameters of the TFT network
 		std::vector<Element> _w;
+		std::vector<Element> _pw; // precomputed factor
 
 		// Exchange of one CEKSTV switch with param `a`
-		template <bool T>
-		static void exchange (const Field &f, Element &x, Element &y, const Element &a);
+		template <bool T, class M>
+		static void exchange(const M &f, Element &x, Element &y, const Element &a, const Element &pa);
 
 		// Apply one level of stride s
-		template <bool T, int S = 0>
-		static void level (const Field &field, Element * __restrict y, const Element *&weights, int n, int stride = S);
+		template <bool T, int S = 0, class M>
+		static void level(const M &mul, Element * __restrict y, const Element *&weights, const Element *&precomps, int n, int stride = S);
 
 		// y = Ax (or y = A^Tx)
-		template <bool T, class OutVector, class InVector>
-		OutVector& run (OutVector &y, const InVector &x) const;
+		template <bool T, class M, class OutVector, class InVector>
+		OutVector& run(const M &mul, OutVector &y, const InVector &x) const;
 
 	}; // template <class Field, class Vector> class Butterfly
 
