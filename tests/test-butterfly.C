@@ -195,10 +195,12 @@ static bool testCekstvSwitch (const Field &F, unsigned int iterations, size_t n,
 		typedef Butterfly<Field, CekstvSwitch<Field> > Blackbox1;
 
 		Diagonal<Field> D (d);
-		// typedef Diagonal<Field> Blackbox2;
+		typedef Diagonal<Field> Blackbox2;
 
-		Compose<Blackbox1>  DQ (&P, &Q);
-		typedef Compose<Blackbox1, Blackbox1> Blackbox3;
+		// the right factor is a transposed network
+		Transpose<Blackbox1> QT (&Q);
+		typedef Compose<Blackbox2, Transpose<Blackbox1> > Blackbox3;
+		Blackbox3 DQ (&D, &QT);
 		Compose<Blackbox1, Blackbox3> A (P, DQ);
 		typedef Compose<Blackbox1, Blackbox3> Blackbox4;
 		//Compose<BlasVector<Field> > A (&P, &DQ);
@@ -347,8 +349,13 @@ int main (int argc, char **argv)
 	if (!testCekstvSwitch  (F, iterations, n, k)) pass = false;
 
 	// Blackbox
-	Butterfly<Field> P(F, n);
-	if (!testBlackboxNoRW(P)) pass = false;
+	Field::RandIter gen(F);
+	CekstvSwitch<Field>::Factory factory(gen);
+	const size_t sizes[] = {1, 2, 3, 16, 17, 33, n};
+	for (size_t size : sizes) {
+		Butterfly<Field> P(F, size, factory);
+		if (!testBlackboxNoRW(P)) pass = false;
+	}
 
 	commentator().stop("butterfly preconditioner test suite");
 	return pass ? 0 : -1;

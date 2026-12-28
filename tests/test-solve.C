@@ -35,6 +35,7 @@
 
 #include "linbox/linbox-config.h"
 
+#include <algorithm>
 #include <iostream>
 #include <fstream>
 #include <cstdio>
@@ -297,11 +298,10 @@ static bool testSingularConsistentSolve (const Field          &F,
 	VectorWrapper::ensureDim (b, n);
 	VectorWrapper::ensureDim (x, n);
 	VectorWrapper::ensureDim (y, n);
-	VectorWrapper::ensureDim (d1, n);
-	VectorWrapper::ensureDim (b1, n);
+	VectorWrapper::ensureDim (d1, stream1.dim ());
+	VectorWrapper::ensureDim (b1, stream2.dim ());
 
 	MethodTraits traits (method);
-	traits.preconditioner = Preconditioner::None;
 
 	while (stream1 && stream2) {
 		commentator().startIteration ((unsigned)stream1.j ());
@@ -314,6 +314,11 @@ static bool testSingularConsistentSolve (const Field          &F,
 
 		VD.copy (d, d1);
 		VD.copy (b, b1);
+		if (traits.preconditioner != Preconditioner::None) {
+			// make the leading minor singular, so that the preconditioner is needed
+			std::reverse (d.begin (), d.end ());
+			std::reverse (b.begin (), b.end ());
+		}
 
 		ostream &report = commentator().report (Commentator::LEVEL_IMPORTANT, INTERNAL_DESCRIPTION);
 		report << "Diagonal entries: ";
@@ -554,6 +559,8 @@ static bool testSingularPreconditionedSolve (const Field                  &F,
 
 	Method::Wiedemann traits;
 	traits.preconditioner = preconditioner;
+	traits.certifyInconsistency = true;
+	traits.checkResult = true; // without it, Wiedemann returns a wrong x instead of failing
 
 	while (stream1 && stream2) {
 		commentator().startIteration ((unsigned)stream1.j ());
@@ -808,7 +815,8 @@ int main (int argc, char **argv)
 	//commentator().getMessageClass (BRIEF_REPORT).setMaxDepth (4);
 
 	RandomDenseStream<Field,BlasVector<Field>, Field::NonZeroRandIter> stream1 (F, nzgen, n, (unsigned int)iterations), stream2 (F, nzgen, n, (unsigned int)iterations);
-	RandomDenseStream<Field> stream3 (F, gen, r, (unsigned int)iterations), stream4 (F, gen, r, (unsigned int)iterations);
+	RandomDenseStream<Field,BlasVector<Field>, Field::NonZeroRandIter> stream3 (F, nzgen, r, (unsigned int)iterations);
+	RandomDenseStream<Field> stream4 (F, gen, r, (unsigned int)iterations);
 	RandomSparseStream<Field> stream6 (F, gen, (double) r / (double) n, n, (unsigned int)iterations);
 	RandomSparseStream<Field> A_stream (F, gen, (double) r / (double) n, n, m);
 #if 1
@@ -831,6 +839,12 @@ int main (int argc, char **argv)
 	if (!testSingularConsistentSolve     (F, n, stream3, stream4,
 					      "Wiedemann", Method::Wiedemann ()))
 		pass = false;
+	if (!testSingularConsistentSolve     (F, n, stream3, stream4,
+					      "Wiedemann, Butterfly preconditioner", Method::Wiedemann(Preconditioner::Butterfly)))
+		pass = false;
+	if (!testSingularConsistentSolve     (F, n, stream3, stream4,
+					      "Wiedemann, Sparse preconditioner", Method::Wiedemann(Preconditioner::Sparse)))
+		pass = false;
 	if (!testSingularInconsistentSolve   (F, stream3, stream2,
 					      "Wiedemann", Method::Wiedemann ()))
 		pass = false;
@@ -838,7 +852,10 @@ int main (int argc, char **argv)
 
 #if 1
 	if (!testSingularPreconditionedSolve (F, stream6, stream2,
-					      "Sparse preconditioner", Preconditioner::Butterfly))
+					      "Butterfly preconditioner", Preconditioner::Butterfly))
+		pass = false;
+	if (!testSingularPreconditionedSolve (F, stream6, stream2,
+					      "Sparse preconditioner", Preconditioner::Sparse))
 		pass = false;
 #endif
 

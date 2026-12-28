@@ -115,14 +115,6 @@ namespace LinBox
 		typedef Butterfly<_Field, Switch, Mul> Self_t;
 		typedef typename Field::Element Element;
 
-		/** No-Op Constructor
-		*/
-		Butterfly (const Field &F, size_t n) :
-			_field (&F), _VD (F), _n (n)
-		{}
-
-
-
 		/** Constructor from an integer and a switch object.
 		 * The switch object is an object that is applied
 		 * to two references to elements to switch them.  It must have both

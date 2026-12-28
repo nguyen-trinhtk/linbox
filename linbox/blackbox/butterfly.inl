@@ -353,7 +353,7 @@ namespace LinBox
 	template <bool T, class M, class OutVector, class InVector>
 	inline OutVector& Butterfly<Field, Switch, Mul>::run(const M &mul, OutVector& y, const InVector& x) const
 	{
-		// no-op constructor: identity
+		// no switches (n <= 1): identity
 		if (_w.empty()) { 
 			_VD.copy (y, x);
 			return y;

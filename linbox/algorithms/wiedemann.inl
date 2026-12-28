@@ -299,10 +299,14 @@ namespace LinBox
 				commentator().start ("Constructing butterfly preconditioner");
 
 				typedef Butterfly<Field> ButterflyP;
-				ButterflyP P(field(), A.rowdim ());
-				ButterflyP Q(field(), A.coldim ());
-				Compose< Blackbox, ButterflyP > AQ(&A, &Q);
-				Compose< ButterflyP, Compose< Blackbox, ButterflyP > > PAQ(&P, &AQ);
+				typename Field::RandIter gen(field());
+				typename CekstvSwitch<Field>::Factory factory(gen);
+				ButterflyP P(field(), A.rowdim(), factory);
+				ButterflyP QT(field(), A.coldim(), factory);
+				// Q must be transposed network
+				Transpose<ButterflyP> Q(&QT);
+				Compose< Blackbox, Transpose<ButterflyP> > AQ(&A, &Q);
+				Compose< ButterflyP, Compose< Blackbox, Transpose<ButterflyP> > > PAQ(&P, &AQ);
 				commentator().stop ("done");
 
 				sfrs = findRandomSolution (PAQ, x, b, r, &P, &Q);
@@ -430,7 +434,7 @@ namespace LinBox
 		commentator().start ("Solving singular system with generic rank profile (Wiedemann)",
 				   "WiedemannSolver::findRandomSolution");
 
-		Vector v(A.field(),0), Avpb(A.field(),0), PAvpb(A.field(),0), bp(A.field(),0), xp(A.field(),0), Qinvx(A.field(),0);
+		Vector v(A.field(),0), Avpb(A.field(),0), Pb(A.field(),0), bp(A.field(),0), xp(A.field(),0), Qinvx(A.field(),0);
 
 		RandomDenseStream<Field, Vector> stream (field(), _randiter, A.coldim ());
 
@@ -444,20 +448,18 @@ namespace LinBox
 
 			stream >> v;
 
+			// A is already preconditioned (PAQ)
+			// so only b still needs P
 			A.apply (Avpb, v);
-			_VD.addin (Avpb, b);
 			if (P != NULL) {
-				VectorWrapper::ensureDim (PAvpb, A.rowdim ());
-				P->apply (PAvpb, Avpb);
-                if (r != 0) {
-				    _VD.copy (bp, PAvpb, 0, r);
-                }
+				VectorWrapper::ensureDim (Pb, A.rowdim ());
+				P->apply (Pb, b);
+				_VD.addin (Avpb, Pb);
 			}
-			else {
-                if (r != 0) {
-				    _VD.copy (bp, Avpb, 0, r);
-                }
-			}
+			else
+				_VD.addin (Avpb, b);
+			if (r != 0)
+				_VD.copy (bp, Avpb, 0, r);
 
 			commentator().stop ("done");
 		}
@@ -479,16 +481,14 @@ namespace LinBox
 			throw LinboxError ("solveNonsingular returned bad value");
 		}
 
-		if (Q != NULL) {
-			VectorWrapper::ensureDim (Qinvx, A.coldim ());
-			_VD.copy (Qinvx, xp);
+		// pad xp with zeros here, not in x, which may hold old values
+		VectorWrapper::ensureDim (Qinvx, A.coldim ());
+		_VD.copy (Qinvx, xp);
+		_VD.subin (Qinvx, v);
+		if (Q != NULL)
 			Q->apply (x, Qinvx);
-		}
-		else {
-			_VD.copy (x, xp);
-		}
-
-		_VD.subin (x, v);
+		else
+			_VD.copy (x, Qinvx);
 
 		commentator().stop ("done", NULL, "WiedemannSolver::findRandomSolution");
 
@@ -621,7 +621,9 @@ namespace LinBox
 
 		SparseMatrix<Field>    *P = new SparseMatrix<Field> (field(), m, m);
 
-		RandomSparseStream<Field,typename SparseMatrix<Field>::Row> stream (field(), _randiter, init_p, m, m);
+		// The default seed, time(NULL), gives every matrix built within
+		// the same second the same sparsity pattern, so retries are useless
+		RandomSparseStream<Field,typename SparseMatrix<Field>::Row> stream (field(), _randiter, init_p, m, m, (uint64_t)BaseTimer::seed());
 
 		for (unsigned int i = 0; i < m; ++i) {
 		double                   new_p;
