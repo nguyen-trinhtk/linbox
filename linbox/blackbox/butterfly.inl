@@ -67,14 +67,14 @@ namespace LinBox
 	{
 	
 // Use compiler's built-in shuffle
-#if defined(__has_builtin)
-#if __has_builtin(__builtin_shufflevector)
-#define __LINBOX_BUTTERFLY_SHUFFLE
-#endif
+#if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 12)
+#define __LINBOX_BUTTERFLY_SHUFFLEVECTOR // __builtin_shufflevector
+#elif defined(__GNUC__) && !defined(__INTEL_COMPILER)
+#define __LINBOX_BUTTERFLY_SHUFFLE // older GCC: __builtin_shuffle
 #endif
 
 // Bytes per SIMD register (0 if scalar)
-#if !defined(__LINBOX_BUTTERFLY_SHUFFLE)
+#if !defined(__LINBOX_BUTTERFLY_SHUFFLEVECTOR) && !defined(__LINBOX_BUTTERFLY_SHUFFLE)
 		// No builtin shuffle intrinsics
 		const int butterflySimdBytes = 0;
 #elif defined(__AVX512F__)
@@ -86,7 +86,6 @@ namespace LinBox
 #else
 		const int butterflySimdBytes = 0;
 #endif
-#undef __LINBOX_BUTTERFLY_SHUFFLE
 
 
 		template <class Element>
@@ -137,14 +136,26 @@ namespace LinBox
 				return isHi(p) ? (VL + switchAt(p)) : switchAt(p); 
 			}
 
+			// Pick positions P of (a, b)
+			template <int... P>
+			static Reg shuffle(const Reg &a, const Reg &b)
+			{
+#if defined(__LINBOX_BUTTERFLY_SHUFFLE)
+				typedef decltype(a == b) Mask; // signed ints of sizeof(Element)
+				return __builtin_shuffle(a, b, Mask{P...});
+#else
+				return __builtin_shufflevector(a, b, P...);
+#endif
+			}
+
 			template <int... I>
 			static void deinterleave_(const Element *y, Element *lo, Element *hi, Lanes<I...>)
 			{
 				Reg y1, y2;
 				std::memcpy(&y1, y, sizeof(Reg));
 				std::memcpy(&y2, y + VL, sizeof(Reg));
-				const Reg l = __builtin_shufflevector(y1, y2, loPos(I)...);
-				const Reg h = __builtin_shufflevector(y1, y2, hiPos(I)...);
+				const Reg l = shuffle<loPos(I)...>(y1, y2);
+				const Reg h = shuffle<hiPos(I)...>(y1, y2);
 				std::memcpy(lo, &l, sizeof(Reg));
 				std::memcpy(hi, &h, sizeof(Reg));
 			}
@@ -155,8 +166,8 @@ namespace LinBox
 				Reg l, h;
 				std::memcpy(&l, lo, sizeof(Reg));
 				std::memcpy(&h, hi, sizeof(Reg));
-				const Reg y1 = __builtin_shufflevector(l, h, source(I)...);
-				const Reg y2 = __builtin_shufflevector(l, h, source(VL + I)...);
+				const Reg y1 = shuffle<source(I)...>(l, h);
+				const Reg y2 = shuffle<source(VL + I)...>(l, h);
 				std::memcpy(y, &y1, sizeof(Reg));
 				std::memcpy(y + VL, &y2, sizeof(Reg));
 			}
@@ -168,6 +179,8 @@ namespace LinBox
 			static void deinterleave(const Element *, Element *, Element *) {}
 			static void interleave(Element *, const Element *, const Element *) {}
 		};
+#undef __LINBOX_BUTTERFLY_SHUFFLEVECTOR
+#undef __LINBOX_BUTTERFLY_SHUFFLE
 	}
 
 	// Multiplication methods: axpyin does r += w * x, with pw = precompute(w)
